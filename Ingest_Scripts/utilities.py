@@ -520,25 +520,126 @@ def connect_to_google_sheet(
         raise RuntimeError(msg) from error
 
 
+def column_number_to_letters(number: int) -> str:
+    """Convert a 1-based column number to a spreadsheet column label.
+
+    Args:
+        number: Column number, where 1 is column A.
+
+    Returns:
+        Column label such as ``A``, ``Z``, or ``AA``.
+    """
+    letters = ''
+
+    while number > 0:
+        number, remainder = divmod(number - 1, 26)
+        letters = chr(65 + remainder) + letters
+
+    return letters
+
+
+def is_blank_cell(value: Any) -> bool:
+    """Return True if a sheet cell is None, empty, or only whitespace."""
+    return value is None or str(value).strip() == ''
+
+
+def check_sheet_headers(
+    headers: list[str],
+    rows: list[list[Any]],
+    source: str,
+    logger: logging.Logger | None = None,
+) -> tuple[list[str], list[list[Any]]]:
+    """Apply strict header rules to sheet data.
+
+    Entirely empty columns with no header are dropped. Any other blank or
+    repeated header is rejected.
+
+    Args:
+        headers: Header names, already stripped of surrounding whitespace.
+        rows: Data rows, each padded to the width of ``headers``.
+        source: Human-readable sheet description for messages.
+        logger: Optional logger.
+
+    Returns:
+        Tuple of the retained headers and the rows reduced to those columns.
+
+    Raises:
+        ValueError: If an unnamed column contains data or a header is
+            repeated.
+    """
+    keep = []
+    unnamed_with_data = []
+
+    for index, header in enumerate(headers):
+        if header:
+            keep.append(index)
+            continue
+
+        column = column_number_to_letters(index + 1)
+
+        if any(not is_blank_cell(row[index]) for row in rows):
+            unnamed_with_data.append(column)
+        elif logger:
+            logger.info(
+                "Dropped empty column %s with no header from %s.",
+                column,
+                source,
+            )
+
+    if unnamed_with_data:
+        raise ValueError(
+            f"{source} has data in column(s) "
+            f"{', '.join(unnamed_with_data)} with no header. Add a header "
+            "or clear the data."
+        )
+
+    kept_headers = [headers[index] for index in keep]
+    seen = set()
+    duplicates = []
+
+    for header in kept_headers:
+        if header in seen and header not in duplicates:
+            duplicates.append(header)
+        seen.add(header)
+
+    if duplicates:
+        raise ValueError(
+            f"{source} has duplicate header(s): "
+            f"{', '.join(repr(name) for name in duplicates)}. "
+            "Each column needs a unique header."
+        )
+
+    return kept_headers, [[row[index] for index in keep] for row in rows]
+
+
 def read_google_sheet(
     sheet_id: str,
     sheet_name: str | None = None,
     credentials_file: str | Path = 'credentials.json',
-    logger: logging.Logger | None = None
+    logger: logging.Logger | None = None,
+    strict_headers: bool = False,
 ) -> pd.DataFrame:
     """Read a Google Sheet tab into a DataFrame.
+
+    Surrounding whitespace is stripped from headers, and data placed to the
+    right of the last header is rejected.
 
     Args:
         sheet_id: Google Sheet ID.
         sheet_name: Optional tab name. If omitted, the first tab is used.
         credentials_file: Path to service account JSON credentials.
         logger: Optional logger.
+        strict_headers: If True, drop entirely empty unnamed columns and
+            reject unnamed columns that contain data and repeated headers.
+            If False, blank and repeated headers are passed through.
 
     Returns:
         DataFrame containing sheet data.
 
     Raises:
-        ValueError: If the sheet cannot be accessed or tab is missing.
+        ValueError: If the sheet cannot be accessed, the tab is missing,
+            a row has data beyond the last header, or ``strict_headers`` is
+            True and the headers are blank or repeated.
     """
     service = connect_to_google_sheet(credentials_file, logger=logger)
 
@@ -583,13 +684,51 @@ def read_google_sheet(
     if not values:
         return pd.DataFrame()
 
-    # Pad each row to match number of headers
-    headers = values[0]
+    source = f"Google Sheet {sheet_id} (tab '{sheet_name}')"
+
+    # Strip surrounding whitespace so headers match consistently
+    raw_headers = values[0]
+    headers = [str(header).strip() for header in raw_headers]
+    stripped = [
+        repr(raw) for raw, clean in zip(raw_headers, headers)
+        if raw != clean
+    ]
+
+    if stripped and logger:
+        logger.info(
+            "Stripped surrounding whitespace from header(s) in %s: %s",
+            source,
+            ', '.join(stripped),
+        )
+
     rows = values[1:] if len(values) > 1 else []
     max_cols = len(headers)
 
+    # Reject data to the right of the last header. The Sheets API trims
+    # trailing empty cells, so a header-less column of data shows up as a row
+    # that is wider than the header row.
+    for row_number, row in enumerate(rows, start=2):
+        for offset, cell in enumerate(row[max_cols:]):
+            if is_blank_cell(cell):
+                continue
+
+            column = column_number_to_letters(max_cols + offset + 1)
+            where = (
+                "the header row is empty"
+                if max_cols == 0
+                else (
+                    "beyond the last header (column "
+                    f"{column_number_to_letters(max_cols)})"
+                )
+            )
+            raise ValueError(
+                f"{source} has data in cell {column}{row_number}, {where}. "
+                "Add a header for that column or clear the data."
+            )
+
+    # Drop blank cells beyond the headers and pad short rows
     padded_rows = [
-        row + [None] * (max_cols - len(row))
+        row[:max_cols] + [None] * (max_cols - len(row))
         for row in rows
     ]
 
@@ -601,6 +740,14 @@ def read_google_sheet(
             for cell in row
         )
     ]
+
+    if strict_headers:
+        headers, filtered_rows = check_sheet_headers(
+            headers,
+            filtered_rows,
+            source,
+            logger,
+        )
 
     return pd.DataFrame(filtered_rows, columns=headers)
 

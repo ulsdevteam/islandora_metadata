@@ -222,6 +222,74 @@ def resolve_sheet_ids(
 
 # --- DataFrame Helpers ---
 
+def find_case_mismatches(
+    dataframes: list[pd.DataFrame],
+    targets: list[str],
+) -> list[str]:
+    """Find columns that match a target name except for letter case.
+
+    Args:
+        dataframes: DataFrames to search.
+        targets: Exact column names that were expected.
+
+    Returns:
+        Descriptions such as ``'ID' in Google Sheet abc``.
+    """
+    wanted = {target.casefold() for target in targets}
+    found = []
+
+    for index, dataframe in enumerate(dataframes):
+        label = str(
+            dataframe.attrs.get('sheet_name', f'DataFrame {index + 1}')
+        )
+
+        for column in dataframe.columns:
+            if str(column).casefold() in wanted and str(column) not in targets:
+                found.append(f"'{column}' in {label}")
+
+    return found
+
+
+def check_header_case_collisions(dataframes: list[pd.DataFrame]) -> None:
+    """Reject headers that differ only by letter case.
+
+    Field names are case-sensitive downstream, so differently cased headers
+    are reported rather than merged under a guessed spelling.
+
+    Args:
+        dataframes: DataFrames that will be merged.
+
+    Raises:
+        ValueError: If a header appears with more than one capitalization,
+            within one sheet or across sheets.
+    """
+    spellings: dict[str, dict[str, list[str]]] = {}
+
+    for index, dataframe in enumerate(dataframes):
+        label = str(
+            dataframe.attrs.get('sheet_name', f'DataFrame {index + 1}')
+        )
+
+        for column in dataframe.columns:
+            variants = spellings.setdefault(str(column).casefold(), {})
+            variants.setdefault(str(column), []).append(label)
+
+    problems = [
+        ', '.join(
+            f"'{spelling}' in {', '.join(labels)}"
+            for spelling, labels in variants.items()
+        )
+        for variants in spellings.values()
+        if len(variants) > 1
+    ]
+
+    if problems:
+        raise ValueError(
+            "Headers differ only by letter case. Make them identical in "
+            "every sheet: " + '; '.join(problems) + "."
+        )
+
+
 def resolve_id_column(
     dataframes: list[pd.DataFrame],
     id_col: str | None = None,
@@ -263,10 +331,19 @@ def resolve_id_column(
         ]
 
         if missing_sources:
-            raise ValueError(
+            message = (
                 f"Identifier column '{id_col}' was not found in: "
                 f"{', '.join(missing_sources)}."
             )
+            case_matches = find_case_mismatches(dataframes, [id_col])
+
+            if case_matches:
+                message += (
+                    " Found with different letter case: "
+                    f"{', '.join(case_matches)}."
+                )
+
+            raise ValueError(message)
 
         return id_col
 
@@ -289,11 +366,20 @@ def resolve_id_column(
         for label, columns in available_columns
     )
 
-    raise ValueError(
+    message = (
         "No shared identifier column was found. Expected either "
         "'identifier' or 'id' in every sheet. "
         f"Available columns: {details}"
     )
+    case_matches = find_case_mismatches(dataframes, ['identifier', 'id'])
+
+    if case_matches:
+        message += (
+            ". Found with different letter case: "
+            f"{', '.join(case_matches)}."
+        )
+
+    raise ValueError(message)
 
 
 def validate_id_column(
@@ -648,9 +734,12 @@ def load_google_sheets(
             sheet_name=sheet_name,
             credentials_file=credentials_file,
             logger=logger,
+            strict_headers=True,
         )
         df.attrs['sheet_name'] = f"Google Sheet {sheet_id}"
         dataframes.append(df)
+
+    check_header_case_collisions(dataframes)
 
     resolved_id_col = resolve_id_column(
         dataframes,
