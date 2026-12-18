@@ -498,13 +498,18 @@ def merge_dataframes_by_id(
 
         if overwrite_existing:
             # Add columns found only in the incoming DataFrame before updating
-            # shared records
-            combined = combined.reindex(
-                columns=combined.columns.union(
-                    incoming.columns,
-                    sort=False,
+            # shared records. They are created as object columns because
+            # reindex() would make them all-NaN float columns, which cannot
+            # accept the string values that update() writes into them.
+            for new_col in incoming.columns.difference(
+                combined.columns,
+                sort=False,
+            ):
+                combined[new_col] = pd.Series(
+                    pd.NA,
+                    index=combined.index,
+                    dtype='object',
                 )
-            )
 
             if not existing_ids.empty:
                 # Preserve the original values temporarily so the number of
@@ -582,8 +587,11 @@ def merge_dataframes_by_id(
                     source_label,
                 )
 
-            # Fill blanks with incoming values and add any new rows or columns
-            combined = combined.combine_first(incoming)
+            # Fill blanks with incoming values and add any new rows or columns.
+            # combine_first() sorts the combined row index, so reapply the
+            # first-seen order (existing rows, then new rows) afterward.
+            row_order = combined.index.append(new_ids)
+            combined = combined.combine_first(incoming).reindex(row_order)
 
         if logger and not new_ids.empty:
             logger.info(
