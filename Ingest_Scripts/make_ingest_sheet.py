@@ -1213,7 +1213,6 @@ def prepare_config(
             "was written for this batch."
         )
         logger.error(message)
-        print(message)
         return None
 
     with config_src.open('r', encoding='utf-8') as f:
