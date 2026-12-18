@@ -492,6 +492,18 @@ def connect_to_google_sheet(
         FileNotFoundError: If the credentials file does not exist.
         RuntimeError: If the service cannot be created.
     """
+    # Treat None, '' and whitespace-only values as unset. Path(None) raises
+    # a TypeError, and Path('') is the current directory, which would pass the
+    # existence check below.
+    if not credentials_file or not str(credentials_file).strip():
+        msg = (
+            "Google credentials file not specified. Set "
+            "GOOGLE_CREDENTIALS_FILE in .env or pass --credentials_file."
+        )
+        if logger:
+            logger.error(msg)
+        raise FileNotFoundError(msg)
+
     credentials_path = Path(credentials_file)
 
     if not credentials_path.exists():
